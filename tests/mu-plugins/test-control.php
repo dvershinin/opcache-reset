@@ -1038,6 +1038,32 @@ function opcache_test_fastcgi( $request ) {
 		);
 	}
 
+	if ( 'test_begin_request_bytes' === $action ) {
+		// Byte layout of the BEGIN_REQUEST record; any pack() warning is captured.
+		require_once WP_PLUGIN_DIR . '/opcache-reset/opcache-fastcgi.php';
+
+		$warnings = array();
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Capture pack() warnings for the assertion.
+		set_error_handler(
+			function ( $errno, $errstr ) use ( &$warnings ) {
+				$warnings[] = $errstr;
+				return true;
+			}
+		);
+		$record = gps_fcgi_build_begin_request();
+		restore_error_handler();
+
+		return new WP_REST_Response(
+			array(
+				'success'  => true,
+				'action'   => 'test_begin_request_bytes',
+				'hex'      => bin2hex( $record ),
+				'warnings' => $warnings,
+			),
+			200
+		);
+	}
+
 	if ( 'test_fastcgi_client_e2e' === $action ) {
 		// End-to-end test of the FastCGI client.
 		// This tests the actual FastCGI connection to PHP-FPM.

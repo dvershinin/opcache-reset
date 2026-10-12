@@ -12,6 +12,28 @@ from common import (
 # These tests verify the direct FastCGI client for OPcache reset.
 # =============================================================================
 
+def test_begin_request_record_byte_layout():
+    """BEGIN_REQUEST record is exactly 8-byte header + 8-byte body, warning-free.
+
+    Regression for Sentry PHP-B2: pack() was handed one argument more than its
+    format consumed, emitting "pack(): 1 arguments unused" on every reset.
+    """
+    r = requests.post(
+        f"{API_BASE}/fastcgi-test",
+        json={"action": "test_begin_request_bytes"},
+        headers=_host_headers()
+    )
+    r.raise_for_status()
+    data = r.json()
+
+    assert data["warnings"] == [], f"pack() emitted warnings: {data['warnings']}"
+    record = bytes.fromhex(data["hex"])
+    # Header: version=1, type=BEGIN_REQUEST(1), requestId=1, contentLength=8, padding=0, reserved.
+    assert record[:8] == bytes([1, 1, 0, 1, 0, 8, 0, 0]), record[:8].hex()
+    # Body: role=RESPONDER(1), flags=0 (no keep-alive), 5 reserved zero bytes.
+    assert record[8:] == bytes([0, 1, 0, 0, 0, 0, 0, 0]), record[8:].hex()
+
+
 def test_opcache_reset_function_works():
     """Test that opcache_reset() works in the PHP-FPM environment."""
     # Verify opcache_reset() can be called successfully

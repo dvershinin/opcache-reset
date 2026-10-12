@@ -49,6 +49,20 @@ function gps_fcgi_build_record( $type, $content, $request_id = 1 ) {
 }
 
 /**
+ * Build the FastCGI BEGIN_REQUEST record for a non-keepalive responder.
+ *
+ * Body: role (2 bytes), flags (1 byte), reserved (5 bytes) = 8 bytes total.
+ *
+ * @return string Binary record data.
+ */
+function gps_fcgi_build_begin_request() {
+	return gps_fcgi_build_record(
+		GPS_FCGI_BEGIN_REQUEST,
+		pack( 'nCx5', GPS_FCGI_RESPONDER, 0 )
+	);
+}
+
+/**
  * Build FastCGI name-value pair.
  *
  * @param string $name  Parameter name.
@@ -219,10 +233,7 @@ function gps_fastcgi_opcache_reset( $socket, $chroot = null ) {
 		$script_filename = substr( $script_filename, strlen( $chroot ) );
 	}
 
-	// Build the FastCGI BEGIN_REQUEST record.
-	// Body: role (2 bytes), flags (1 byte), reserved (5 bytes) = 8 bytes total.
-	$begin_request = pack( 'nCCCCCC', GPS_FCGI_RESPONDER, 0, 0, 0, 0, 0, 0 );
-	$request       = gps_fcgi_build_record( GPS_FCGI_BEGIN_REQUEST, $begin_request );
+	$request = gps_fcgi_build_begin_request();
 
 	// Build params.
 	// GPS_OPCACHE_RESET_INTERNAL is a custom param that triggers the reset handler.
