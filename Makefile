@@ -146,8 +146,10 @@ STACK_SERVICES := db wordpress wordpress-no-shell php-fpm php-fpm-file-cache php
 build:
 	cd tests && docker compose build --pull --no-cache
 
+# Builds first, so that a local run never tests with images older than the
+# Dockerfiles, which CI builds on a clean runner. Cached layers make this cheap.
 up:
-	cd tests && docker compose up -d $(STACK_SERVICES)
+	cd tests && docker compose build wordpress wordpress-no-shell tester && docker compose up -d $(STACK_SERVICES)
 
 down:
 	cd tests && docker compose down -v

@@ -43,7 +43,7 @@ services:
         define('DISABLE_WP_CRON', true);
         define('WP_DEBUG_DISPLAY', false);
         define('GPS_OPCACHE_RESET_EXTRA_FILE_CACHE', '/tmp/wp-cli-opcache');
-    # Create that directory at run time: `make tests` never rebuilds an image.
+    # Create that directory at run time, which works with whatever image is running.
     # The image's entrypoint needs `apache2*` as $$1 to install WordPress.
     entrypoint:
       - sh
