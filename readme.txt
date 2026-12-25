@@ -3,7 +3,7 @@ Tags: PHP, Zend, OPcache, cache, WP-CLI
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.4.3
+Stable tag: 2.5.0
 License: GPLv2 or later
 Donate link: https://github.com/sponsors/dvershinin
 Plugin URI: https://www.getpagespeed.com/wordpress-opcache-reset
@@ -32,6 +32,10 @@ Create a CacheTool-compatible `.cachetool.yml` in your WordPress root:
     adapter: fastcgi
     fastcgi: /run/php-fpm/www.sock
 
+If WP-CLI or cron use an OPcache file cache of their own (`opcache.file_cache`), updates made in the WordPress admin cannot see it. Name that directory in `wp-config.php` and the plugin clears it on every reset as well:
+
+    define( 'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE', '/home/example/.cache/opcache' );
+
 ### WP-CLI Commands
 
 Reset OPcache from the command line:
@@ -47,6 +51,12 @@ Output status as JSON:
     wp opcache status --format=json
 
 == Changelog ==
+
+= 2.5.0 =
+* Fix stale code after cron and WP-CLI updates on PHP-FPM pools that use `opcache.file_cache`: the pool's file cache is now cleared before its memory is reset
+* Fix resets of PHP-FPM pools that run with `opcache.file_cache_only`
+* Add the optional `GPS_OPCACHE_RESET_EXTRA_FILE_CACHE` constant to also clear another OPcache file cache, such as the one used by WP-CLI
+* Remove only OPcache's own entries from a file cache directory: the directory itself and anything else stored in it are left alone
 
 = 2.4.3 =
 * Exclude development tooling files that leaked into the 2.4.2 release package
