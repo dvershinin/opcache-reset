@@ -317,7 +317,7 @@ jobs:
           # the `gps_`/`GPS_` prefix (renamed 2026-08-06 — the old `opcache_*`
           # helpers squatted on the PHP OPcache extension's own namespace and
           # `get_linux_distro()` was a generic global). The plugin exposes no
-          # public hooks or user-facing constants, so no unprefixed name has a
+          # public hooks or unprefixed constants, so no unprefixed name has a
           # backward-compat claim. If this job flags a prefix, a hidden file, or
           # missing direct-access protection: fix it, don't add an ignore-code.
           ignore-codes: 'WordPress.WP.AlternativeFunctions.file_system_operations_is_writable,WordPress.WP.AlternativeFunctions.file_system_operations_mkdir,WordPress.WP.AlternativeFunctions.file_system_operations_rmdir,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.AlternativeFunctions.rename_rename,WordPress.WP.AlternativeFunctions.file_system_operations_fwrite,WordPress.WP.AlternativeFunctions.file_system_operations_fread,WordPress.WP.AlternativeFunctions.file_system_operations_fclose'

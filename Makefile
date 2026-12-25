@@ -136,11 +136,18 @@ changelog:
 # Docker / Testing
 # ============================================================================
 
+# Everything but `tester` and `wpcli`, which only run on demand. Never use a bare
+# `docker compose up`: it also starts `tester`, i.e. the whole suite, before
+# WordPress is set up and next to the real run. A compose profile is no
+# alternative: with Compose v2, `down -v` then leaves `tester` and wp_data behind.
+STACK_SERVICES := db wordpress wordpress-no-shell php-fpm php-fpm-file-cache php-fpm-file-only php-fpm-root \
+	php-fpm-quoted-off php-fpm-no-rename php-fpm-upgrade
+
 build:
 	cd tests && docker compose build --pull --no-cache
 
 up:
-	cd tests && docker compose up -d
+	cd tests && docker compose up -d $(STACK_SERVICES)
 
 down:
 	cd tests && docker compose down -v
@@ -164,7 +171,7 @@ pytest:
 
 teststack:
 	# Use test-local docker-compose.yml under tests
-	cd tests && docker compose up -d && \
+	cd tests && docker compose up -d $(STACK_SERVICES) && \
 	bash setup.sh && \
 	docker compose run --rm tester -q && \
 	docker compose down -v

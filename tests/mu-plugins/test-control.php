@@ -205,6 +205,17 @@ add_action(
 			)
 		);
 
+		// File caches that only GPS_OPCACHE_RESET_EXTRA_FILE_CACHE can tell the plugin about.
+		register_rest_route(
+			'test/v1',
+			'/extra-file-cache',
+			array(
+				'methods'             => 'POST',
+				'callback'            => 'opcache_test_extra_file_cache',
+				'permission_callback' => '__return_true',
+			)
+		);
+
 		// WP-CLI command test.
 		register_rest_route(
 			'test/v1',
@@ -387,14 +398,15 @@ function opcache_test_file_cache_info() {
  */
 function opcache_test_file_cache_fixture( $request ) {
 	$file_cache_dir = ini_get( 'opcache.file_cache' );
-	$fixture_dir    = $file_cache_dir . '/gps-test/nested';
-	$marker         = $fixture_dir . '/marker';
+	// A reset only removes what OPcache itself created, so the marker has to look like that.
+	$fixture_dir = $file_cache_dir . '/0123456789abcdef0123456789abcdef/nested';
+	$marker      = $fixture_dir . '/marker.php.bin';
 
 	if ( 'setup' === $request->get_param( 'action' ) ) {
 		if ( ! is_dir( $fixture_dir ) ) {
 			mkdir( $fixture_dir, 0777, true );
 		}
-		file_put_contents( $marker, 'marker' );
+		file_put_contents( $marker, "OPCACHE\0marker" );
 	}
 
 	return new WP_REST_Response(
@@ -1064,6 +1076,34 @@ function opcache_test_fastcgi( $request ) {
 		);
 	}
 
+	if ( 'cli_reset' === $action ) {
+		// Reset a pool the way a cron updater does: WP-CLI in a PHP process that
+		// has no OPcache file cache of its own, pointed at the pool by .cachetool.yml.
+		$php      = 'php -d opcache.enable_cli=0 -d opcache.file_cache=';
+		$yml_path = ABSPATH . '.cachetool.yml';
+		file_put_contents( $yml_path, "adapter: fastcgi\nfastcgi: {$request->get_param( 'socket' )}\n" );
+
+		$output    = array();
+		$exit_code = null;
+		try {
+			exec( "{$php} /usr/local/bin/wp opcache reset --path=/var/www/html --allow-root 2>&1", $output, $exit_code );
+		} finally {
+			unlink( $yml_path );
+		}
+
+		return new WP_REST_Response(
+			array(
+				'success'        => 0 === $exit_code,
+				'action'         => 'cli_reset',
+				'exit_code'      => $exit_code,
+				'output'         => implode( "\n", $output ),
+				// JSON on the wire, so that a failed command reads as null and not as an empty setting.
+				'cli_file_cache' => json_decode( (string) shell_exec( "{$php} -r 'echo json_encode( ini_get( \"opcache.file_cache\" ) );'" ) ),
+			),
+			200
+		);
+	}
+
 	if ( 'test_fastcgi_client_e2e' === $action ) {
 		// End-to-end test of the FastCGI client.
 		// This tests the actual FastCGI connection to PHP-FPM.
@@ -1072,8 +1112,8 @@ function opcache_test_fastcgi( $request ) {
 			$socket = '/run/php/php-fpm.sock';
 		}
 
-		// Check if socket exists.
-		if ( ! file_exists( $socket ) ) {
+		// Check if a unix socket exists; a TCP host:port is not a file.
+		if ( 0 === strpos( $socket, '/' ) && ! file_exists( $socket ) ) {
 			return new WP_REST_Response(
 				array(
 					'success' => false,
@@ -1116,9 +1156,100 @@ function opcache_test_fastcgi( $request ) {
 	return new WP_REST_Response(
 		array(
 			'success' => false,
-			'error'   => 'Unknown action. Use: setup_cachetool_yml, cleanup_cachetool_yml, test_yml_parsing, test_opcache_reset_works, test_fastcgi_client_e2e.',
+			'error'   => 'Unknown action. Use: setup_cachetool_yml, cleanup_cachetool_yml, test_yml_parsing, test_opcache_reset_works, cli_reset, test_fastcgi_client_e2e.',
 		),
 		400
+	);
+}
+
+/**
+ * Work on an OPcache file cache directory in this container.
+ *
+ * `write` and `remove` take a `file` relative to `directory`. Every action
+ * answers with the state that it leaves `directory` in.
+ *
+ * @param WP_REST_Request $request The request object.
+ * @return WP_REST_Response
+ */
+function opcache_test_extra_file_cache( $request ) {
+	require_once WP_PLUGIN_DIR . '/opcache-reset/tests/fixtures/cache-directory.php';
+
+	$directory = $request->get_param( 'directory' );
+	$path      = $directory . '/' . $request->get_param( 'file' );
+	$output    = null;
+	$planted   = null;
+
+	switch ( $request->get_param( 'action' ) ) {
+		case 'write':
+			if ( ! is_dir( dirname( $path ) ) ) {
+				mkdir( dirname( $path ), 0700, true );
+			}
+			file_put_contents( $path, '.bin' === substr( $path, -4 ) ? GPS_TEST_SCRIPT : 'fixture' );
+			if ( $request->get_param( 'mode' ) ) {
+				chmod( $directory, octdec( $request->get_param( 'mode' ) ) );
+			}
+			break;
+
+		case 'remove':
+			gps_test_remove( $directory, array( $request->get_param( 'file' ) ) );
+			break;
+
+		case 'plant':
+			// Things that OPcache did not create, see gps_test_plant().
+			$planted = gps_test_plant( $directory );
+			break;
+
+		case 'run_cli':
+			// Run a script in a PHP CLI process that has `directory` as its only cache.
+			$output = shell_exec(
+				'php -d opcache.enable_cli=1 -d opcache.file_cache=' . escapeshellarg( $directory )
+				. ' -d opcache.file_cache_only=1 -d opcache.validate_timestamps=0 -d opcache.file_update_protection=0 '
+				. escapeshellarg( $request->get_param( 'script' ) ) . ' 2>&1'
+			);
+			break;
+
+		case 'wp_reset':
+			// Reset from WP-CLI, with values of its own for the constant and, if given, for
+			// the PHP settings in `ini`. Started in the root directory, so that a relative
+			// path resolves to an existing one.
+			$config = "define( 'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE', " . var_export( $request->get_param( 'constant' ), true ) . ' );';
+			$flags  = '';
+			foreach ( (array) $request->get_param( 'ini' ) as $name => $value ) {
+				$flags .= ' -d ' . escapeshellarg( "$name=$value" );
+			}
+			$output = shell_exec(
+				'cd / && WORDPRESS_CONFIG_EXTRA=' . escapeshellarg( $config )
+				. " php $flags /usr/local/bin/wp opcache reset --path=/var/www/html 2>&1"
+			);
+			break;
+	}
+
+	clearstatcache();
+	$exists = is_dir( $directory );
+	$tree   = $exists ? gps_test_tree( $directory ) : array();
+	$files  = array();
+	foreach ( $tree as $name => $description ) {
+		if ( 0 !== strpos( $description, 'dir ' ) ) {
+			$files[] = $name;
+		}
+	}
+	sort( $files );
+
+	return new WP_REST_Response(
+		array(
+			'output'   => $output,
+			'constant' => defined( 'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE' ) ? constant( 'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE' ) : null,
+			'exists'   => $exists,
+			'inode'    => $exists ? fileinode( $directory ) : null,
+			'mode'     => $exists ? sprintf( '%04o', fileperms( $directory ) & 07777 ) : null,
+			'uid'      => $exists ? fileowner( $directory ) : null,
+			'gid'      => $exists ? filegroup( $directory ) : null,
+			'planted'  => $planted,
+			'files'    => $files,
+			// An object, also when it is empty.
+			'tree'     => (object) $tree,
+		),
+		200
 	);
 }
 

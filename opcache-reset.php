@@ -12,29 +12,12 @@
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
  */
 
-// Handle direct FastCGI OPcache reset request.
-// This param can ONLY be set via direct FastCGI connection to PHP-FPM.
-// nginx/Apache never forward arbitrary custom CGI params - only HTTP_* headers.
-// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotValidated -- Checking existence only.
-if ( isset( $_SERVER['GPS_OPCACHE_RESET_INTERNAL'] ) && '1' === $_SERVER['GPS_OPCACHE_RESET_INTERNAL'] ) {
-	if ( function_exists( 'opcache_reset' ) ) {
-		$reset = opcache_reset();
-		if ( ! $reset && function_exists( 'opcache_get_status' ) ) {
-			$opcache_status = opcache_get_status( false );
-			$reset          = is_array( $opcache_status ) && ( ! empty( $opcache_status['restart_pending'] ) || ! empty( $opcache_status['restart_in_progress'] ) );
-		}
-		echo $reset ? 'OK' : 'RESET_FAILED';
-	} else {
-		echo 'NO_OPCACHE';
-	}
-	exit;
-}
+// Holds the reset handler for PHP-FPM, which runs without WordPress, so this has to
+// come before the ABSPATH check. Up to 2.4.3 the FastCGI client requested the file
+// that you are looking at, and such a client is answered as well.
+require_once __DIR__ . '/opcache-file-cache.php';
 
 // Prevent direct access.
-//
-// This MUST stay below the FastCGI handler above: that handler is deliberately
-// reachable with WordPress not loaded, which is the entire point of the direct
-// FastCGI reset path. Everything from here down requires a booted WordPress.
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -52,43 +35,40 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 }
 
 /**
- * Recursively remove an OPcache file-cache directory.
+ * Clear the file caches named by GPS_OPCACHE_RESET_EXTRA_FILE_CACHE in wp-config.php.
  *
- * The cache lives outside the WordPress filesystem and must be managed without
- * WP_Filesystem so resets also work when shell functions are disabled.
- *
- * @param string $directory Directory to remove.
- * @return bool Whether the directory was removed or no longer exists.
+ * WP-CLI and cron can have a file cache that this process knows nothing about.
+ * The constant holds its absolute path, or an array of them.
  */
-function gps_opcache_remove_directory( $directory ) {
-	if ( ! is_dir( $directory ) ) {
-		return ! file_exists( $directory );
+function gps_opcache_clear_extra_file_caches() {
+	if ( ! defined( 'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE' ) ) {
+		return;
 	}
 
-	try {
-		$iterator = new RecursiveIteratorIterator(
-			new RecursiveDirectoryIterator( $directory, FilesystemIterator::SKIP_DOTS ),
-			RecursiveIteratorIterator::CHILD_FIRST
-		);
-	} catch ( UnexpectedValueException $exception ) {
-		return false;
-	}
+	$own_directory = ini_get( 'opcache.file_cache' );
+	$own_directory = $own_directory ? realpath( $own_directory ) : false;
 
-	foreach ( $iterator as $item ) {
-		$path = $item->getPathname();
-		if ( $item->isDir() && ! $item->isLink() ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; the result is checked below.
-			if ( ! @rmdir( $path ) && is_dir( $path ) ) {
-				return false;
-			}
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; the result is checked below.
-		} elseif ( ! @unlink( $path ) && file_exists( $path ) ) {
-			return false;
+	foreach ( array_filter( (array) constant( 'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE' ) ) as $directory ) {
+		if ( ! is_string( $directory ) || ! path_is_absolute( $directory ) ) {
+			_doing_it_wrong(
+				__FUNCTION__,
+				sprintf(
+					/* translators: 1: constant name, 2: directory path */
+					esc_html__( '%1$s names %2$s, which is not an absolute path. It was ignored.', 'opcache-reset' ),
+					'GPS_OPCACHE_RESET_EXTRA_FILE_CACHE',
+					esc_html( is_string( $directory ) ? $directory : gettype( $directory ) )
+				),
+				'2.5.0'
+			);
+			continue;
+		}
+
+		// A directory that does not exist yet is no mistake, and the own one was cleared just before.
+		$path = realpath( $directory );
+		if ( false !== $path && $path !== $own_directory ) {
+			gps_opcache_clear_file_cache( $path );
 		}
 	}
-
-	// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; the result is checked below.
-	return @rmdir( $directory ) || ! is_dir( $directory );
 }
 
 /**
@@ -113,45 +93,18 @@ function gps_opcache_reset() {
 	// https://www.getpagespeed.com/server-setup/php/zend-opcache
 	// Follow the principles of reliable file cache clearing from this article
 	$file_cache_dir = ini_get( 'opcache.file_cache' );
-	// Check if file cache is enabled and delete it if enabled
-	if ( $file_cache_dir && is_writable( $file_cache_dir ) ) {
-		// check if we can create subdirectory in the parent directory.
-		// Normally, it's ~/.cache so we can
-		$cache_dir = dirname( $file_cache_dir );
-		if ( ! is_writable( $cache_dir ) ) {
-			$file_cache_dir = null;
-		}
+	$cleared        = gps_opcache_clear_file_cache( $file_cache_dir );
+	if ( $cleared && $file_cache_dir && ! file_exists( $file_cache_dir ) && gps_opcache_has_functions( array( 'mkdir' ) ) ) {
+		// PHP does not create it, and caches nothing in files without it.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Another worker may create it concurrently.
+		@mkdir( $file_cache_dir, 0777, true );
 	}
 
-	$retired_cache_dir = $file_cache_dir ? "{$file_cache_dir}.rm" : null;
-	if ( $retired_cache_dir && file_exists( $retired_cache_dir ) ) {
-		gps_opcache_remove_directory( $retired_cache_dir );
-	}
-
-	if ( $file_cache_dir && $retired_cache_dir && file_exists( $file_cache_dir ) ) {
-		// move it out of the way to avoid race conditions
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Cross-device failure has an in-place fallback below.
-		$cache_rotated = @rename( $file_cache_dir, $retired_cache_dir );
-		if ( ! $cache_rotated ) {
-			// Overlay/container filesystems can reject directory renames with EXDEV.
-			gps_opcache_remove_directory( $file_cache_dir );
-		}
-	}
+	gps_opcache_clear_extra_file_caches();
 
 	// We are in PHP-FPM context and not file cache only
-	if ( php_sapi_name() !== 'cli' && ! ini_get( 'opcache.file_cache_only' ) ) {
+	if ( php_sapi_name() !== 'cli' && ! gps_opcache_ini_flag( 'opcache.file_cache_only' ) ) {
 		opcache_reset();
-	}
-
-	if ( $file_cache_dir ) {
-		if ( $retired_cache_dir && file_exists( $retired_cache_dir ) ) {
-			gps_opcache_remove_directory( $retired_cache_dir );
-		}
-		// make sure OPcache directory is re-created
-		if ( ! file_exists( $file_cache_dir ) ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Another worker may recreate it concurrently.
-			@mkdir( $file_cache_dir, 0777, true );
-		}
 	}
 
 	// A CLI process cannot reset PHP-FPM's shared-memory cache directly, so send

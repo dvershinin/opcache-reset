@@ -1,5 +1,9 @@
 import os
 import time
+import uuid
+import zipfile
+from pathlib import Path
+
 import requests
 import pytest
 from urllib.parse import urlparse
@@ -56,6 +60,39 @@ def fresh_post():
     r.raise_for_status()
     data = r.json()
     return data["id"], data["url"]
+
+
+class Probe:
+    """A script in the shared docroot that includes another one from a phar.
+
+    OPcache keeps scripts from phars in a second top-level entry of the file cache.
+    The phar is a zip, one of the archive formats that PHP accepts.
+    """
+
+    def __init__(self):
+        # Caches on a reused stack still hold earlier runs' probes, so the name must be new.
+        self.path = Path(f"/var/www/html/gps-probe-{uuid.uuid4().hex}.php")
+        self.phar = self.path.with_suffix(".phar")
+        self.cached_as = (f"{self.path}.bin", f"phar:{self.phar}/inner.php.bin")
+
+    def deploy(self, version):
+        """Write both scripts; return the output of a PHP that runs the current ones."""
+        with zipfile.ZipFile(self.phar, "w") as archive:
+            archive.writestr(zipfile.ZipInfo("inner.php"), f"<?php return '{version}';")
+        self.path.write_text(f"<?php echo '{version} ', include 'phar://{self.phar}/inner.php';")
+        # In the past, because OPcache does not cache a file until it is
+        # opcache.file_update_protection seconds old; nor one from 1970.
+        for file in (self.path, self.phar):
+            os.utime(file, (10**9, 10**9))
+        return f"{version} {version}"
+
+
+@pytest.fixture()
+def probe():
+    probe = Probe()
+    yield probe
+    probe.path.unlink(missing_ok=True)
+    probe.phar.unlink(missing_ok=True)
 
 
 def get_headers(url: str):

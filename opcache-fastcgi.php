@@ -191,7 +191,7 @@ function gps_parse_cachetool_yml( $path ) {
  * Reset OPcache via direct FastCGI communication.
  *
  * Sends a FastCGI request directly to PHP-FPM with a custom parameter
- * that triggers the reset handler in opcache-reset.php.
+ * that triggers the reset handler in opcache-file-cache.php.
  * No temporary files needed - completely inline.
  *
  * Security: The GPS_OPCACHE_RESET_INTERNAL param can only be set via
@@ -222,8 +222,9 @@ function gps_fastcgi_opcache_reset( $socket, $chroot = null ) {
 	}
 	stream_set_timeout( $fp, 5 );
 
-	// Use the plugin's own file as the script.
-	$script_filename = __DIR__ . '/opcache-reset.php';
+	// Use the plugin's own file as the script. A pool may still have files of an older
+	// release cached, so this has to be one that no release with another handler had.
+	$script_filename = __DIR__ . '/opcache-file-cache.php';
 	if ( $chroot ) {
 		$chroot = rtrim( $chroot, '/\\' );
 		if ( strpos( $script_filename, $chroot . '/' ) !== 0 ) {
@@ -240,10 +241,10 @@ function gps_fastcgi_opcache_reset( $socket, $chroot = null ) {
 	// This param can ONLY be set via direct FastCGI - nginx/Apache never forward it.
 	$params  = '';
 	$params .= gps_fcgi_build_nvpair( 'SCRIPT_FILENAME', $script_filename );
-	$params .= gps_fcgi_build_nvpair( 'SCRIPT_NAME', '/opcache-reset.php' );
+	$params .= gps_fcgi_build_nvpair( 'SCRIPT_NAME', '/opcache-file-cache.php' );
 	$params .= gps_fcgi_build_nvpair( 'REQUEST_METHOD', 'GET' );
 	$params .= gps_fcgi_build_nvpair( 'QUERY_STRING', '' );
-	$params .= gps_fcgi_build_nvpair( 'REQUEST_URI', '/opcache-reset.php' );
+	$params .= gps_fcgi_build_nvpair( 'REQUEST_URI', '/opcache-file-cache.php' );
 	$params .= gps_fcgi_build_nvpair( 'DOCUMENT_ROOT', __DIR__ );
 	$params .= gps_fcgi_build_nvpair( 'SERVER_PROTOCOL', 'HTTP/1.1' );
 	$params .= gps_fcgi_build_nvpair( 'GATEWAY_INTERFACE', 'CGI/1.1' );

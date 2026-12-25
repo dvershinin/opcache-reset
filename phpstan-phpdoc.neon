@@ -23,6 +23,7 @@ parameters:
     treatPhpDocTypesAsCertain: false
     paths:
         - opcache-reset.php
+        - opcache-file-cache.php
         - opcache-admin.php
         - opcache-fastcgi.php
     scanFiles:

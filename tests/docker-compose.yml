@@ -42,6 +42,15 @@ services:
         define('WP_ENVIRONMENT_TYPE', 'development');
         define('DISABLE_WP_CRON', true);
         define('WP_DEBUG_DISPLAY', false);
+        define('GPS_OPCACHE_RESET_EXTRA_FILE_CACHE', '/tmp/wp-cli-opcache');
+    # Create that directory at run time: `make tests` never rebuilds an image.
+    # The image's entrypoint needs `apache2*` as $$1 to install WordPress.
+    entrypoint:
+      - sh
+      - -c
+      - install -d -o www-data -g www-data -m 0700 /tmp/wp-cli-opcache && exec docker-entrypoint.sh "$$@"
+      - --
+    command: ["apache2-foreground"]
     volumes:
       - wp_data:/var/www/html
       - ../:/var/www/html/wp-content/plugins/opcache-reset
@@ -134,6 +143,18 @@ services:
         condition: service_healthy
       wordpress-no-shell:
         condition: service_healthy
+      php-fpm-file-cache:
+        condition: service_healthy
+      php-fpm-file-only:
+        condition: service_healthy
+      php-fpm-root:
+        condition: service_healthy
+      php-fpm-quoted-off:
+        condition: service_healthy
+      php-fpm-no-rename:
+        condition: service_healthy
+      php-fpm-upgrade:
+        condition: service_healthy
     user: "33:33"
     working_dir: /workspace
     volumes:
@@ -192,6 +213,113 @@ services:
       retries: 10
     networks:
       - opcache_net
+
+  # PHP-FPM pools with a file cache of their own, laid out as in production: the
+  # directory is private to the pool user, in a parent that user can write
+  # (php-fpm-file-only: cannot write, CACHE_PARENT_OWNER).
+  # Reached over TCP inside the network only; do not publish a port.
+  #
+  # What BLACKLIST names is never cached: the plugin directory, so that an edited
+  # reset handler takes effect on a reused stack despite validate_timestamps=0.
+  # php-fpm-upgrade must cache the handler, so there it is only our fixtures.
+  #
+  # POOL_CONFIG is appended to the pool's section of the PHP-FPM configuration.
+  #
+  # Starts after `wordpress`, which has to be the one to populate wp_data.
+  # For the `listen*` and one-`echo`-per-directive rules see php-fpm above.
+  # `-R` only allows a pool user of root, for php-fpm-root below.
+  php-fpm-file-cache: &file-cache-pool
+    image: php:8.2-fpm
+    depends_on:
+      wordpress:
+        condition: service_healthy
+    environment: &pool-environment
+      FILE_CACHE_ONLY: "0"
+      POOL_USER: www-data
+      CACHE_PARENT_OWNER: www-data
+      BLACKLIST: /var/www/html/wp-content/plugins/opcache-reset/
+      POOL_CONFIG: ""
+    volumes:
+      - wp_data:/var/www/html
+      - ../:/var/www/html/wp-content/plugins/opcache-reset
+    command: >
+      sh -c "
+        docker-php-ext-enable opcache &&
+        mkdir -p /home/www-data/.cache/opcache &&
+        chown -R www-data:www-data /home/www-data &&
+        chmod 0700 /home/www-data/.cache/opcache &&
+        chown $$CACHE_PARENT_OWNER /home/www-data/.cache &&
+        printenv BLACKLIST > /usr/local/etc/php/opcache-blacklist.txt &&
+        echo 'opcache.enable=1' > /usr/local/etc/php/conf.d/opcache.ini &&
+        echo 'opcache.validate_timestamps=0' >> /usr/local/etc/php/conf.d/opcache.ini &&
+        echo 'opcache.file_update_protection=0' >> /usr/local/etc/php/conf.d/opcache.ini &&
+        echo 'opcache.file_cache=/home/www-data/.cache/opcache' >> /usr/local/etc/php/conf.d/opcache.ini &&
+        echo opcache.file_cache_only=$$FILE_CACHE_ONLY >> /usr/local/etc/php/conf.d/opcache.ini &&
+        echo 'opcache.blacklist_filename=/usr/local/etc/php/opcache-blacklist.txt' >> /usr/local/etc/php/conf.d/opcache.ini &&
+        sed -i '/^[[:space:]]*listen/d' /usr/local/etc/php-fpm.d/zz-docker.conf &&
+        echo 'listen = 9000' >> /usr/local/etc/php-fpm.d/zz-docker.conf &&
+        echo user = $$POOL_USER >> /usr/local/etc/php-fpm.d/zz-docker.conf &&
+        echo group = $$POOL_USER >> /usr/local/etc/php-fpm.d/zz-docker.conf &&
+        printenv POOL_CONFIG >> /usr/local/etc/php-fpm.d/zz-docker.conf &&
+        php-fpm -R
+      "
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1', 9000) ? 0 : 1);"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks:
+      - opcache_net
+
+  php-fpm-file-only:
+    <<: *file-cache-pool
+    environment:
+      <<: *pool-environment
+      FILE_CACHE_ONLY: "1"
+      CACHE_PARENT_OWNER: root
+
+  # Root workers on a cache directory that belongs to www-data: stands in for
+  # `wp --allow-root` and root crons, which clear the cache of a site user.
+  # One worker, so that a test can look at the process that did the reset.
+  php-fpm-root:
+    <<: *file-cache-pool
+    environment:
+      <<: *pool-environment
+      POOL_USER: root
+      POOL_CONFIG: |
+        pm = static
+        pm.max_children = 1
+
+  # ini_get() answers a quoted value as it is written, and "off" is truthy.
+  php-fpm-quoted-off:
+    <<: *file-cache-pool
+    environment:
+      <<: *pool-environment
+      POOL_CONFIG: php_admin_value[opcache.file_cache_only] = "off"
+
+  # A hardened host: on PHP 8 a call to either of these is a fatal error.
+  php-fpm-no-rename:
+    <<: *file-cache-pool
+    environment:
+      <<: *pool-environment
+      POOL_CONFIG: php_admin_value[disable_functions] = rename,unlink
+
+  # Goes through an update of the plugin itself. The checkout is not mounted here,
+  # so its plugin directory is the empty one in wp_data that the other containers
+  # mount the checkout over. The tester has no such mount either and fills it.
+  # Do not move the chown into the shared command: elsewhere it hits the checkout.
+  php-fpm-upgrade:
+    <<: *file-cache-pool
+    entrypoint:
+      - sh
+      - -c
+      - install -d -o www-data -g www-data /var/www/html/wp-content/plugins/opcache-reset && exec docker-php-entrypoint "$$@"
+      - --
+    environment:
+      <<: *pool-environment
+      BLACKLIST: /var/www/html/wp-content/plugins/opcache-reset/tests/
+    volumes:
+      - wp_data:/var/www/html
 
 volumes:
   wp_data:
